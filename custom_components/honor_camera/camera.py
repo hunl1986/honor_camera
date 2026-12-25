@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 
 import requests
 
@@ -50,9 +51,9 @@ _FRAME_INTERVAL = 0.1
 
 # ffmpeg 输出 MJPEG 的目标宽度（源流 1920×1080）。真机实测：1080p 全尺寸 HEVC
 # 软解 + MJPEG 编码在小内存容器上是卡顿主因——解码侧掉到约 10~12fps、偶发 2~3.5s
-# 停顿，单帧约 59KB（带宽约 600KB/s）。缩放到 1280 宽后解码侧可稳定跟随源流约
-# 13fps、单帧降到约 36~40KB，秒级停顿基本消除；高度按 16:9 等比取偶数值。
-_OUTPUT_WIDTH = 1280
+# 停顿，单帧约 59KB（带宽约 600KB/s）。缩放到 960 宽后单帧约 31KB（约 310KB/s），
+# 浏览器 Web 端逐帧解码与传输压力明显下降；高度按 16:9 等比取偶数值。
+_OUTPUT_WIDTH = 960
 
 
 def _nal_type(nal: bytes) -> int:
@@ -170,6 +171,9 @@ class _EucLiveSession:
         self._last_attempt = 0.0
         self._last_decoder_restart = 0.0
         self._ffmpeg_path: str | None = None
+        # 诊断计数（临时定位周期性卡顿用）
+        self._stat = {"enq": 0, "fed": 0, "jpeg": 0, "drop": 0}
+        self._nal_ring: "deque[int]" = deque(maxlen=30)
 
     # ------------------------------------------------------------- 生命周期
     def ensure_start(self) -> None:
@@ -197,7 +201,7 @@ class _EucLiveSession:
             self._last_error = None
         except EucError as err:
             self._last_error = f"{type(err).__name__}: {err}"
-            _LOGGER.debug("EUC 隧道未就绪：%s", self._last_error)
+            _LOGGER.warning("EUC 隧道未就绪：%s", self._last_error)
             self._close_tunnel()
         except Exception as err:  # noqa: BLE001
             self._last_error = f"{type(err).__name__}: {err}"
@@ -215,6 +219,9 @@ class _EucLiveSession:
             target=self._feed_loop, name=f"honor-feed-{self._device_id[-6:]}",
             daemon=True)
         self._feeder.start()
+        threading.Thread(
+            target=self._diag_loop, name=f"honor-diag-{self._device_id[-6:]}",
+            daemon=True).start()
         last_hb = time.time()
         try:
             for nal, kf, ts in tunnel.iter_nals(meta=True):
@@ -245,6 +252,7 @@ class _EucLiveSession:
         """
         try:
             self._nal_q.put_nowait((nal, kf, ts))
+            self._stat["enq"] += 1
         except queue.Full:
             if kf:
                 with self._lock:
@@ -252,8 +260,11 @@ class _EucLiveSession:
                         self._nal_q.get_nowait()
                 try:
                     self._nal_q.put_nowait((nal, kf, ts))
+                    self._stat["enq"] += 1
                 except queue.Full:
                     pass
+            else:
+                self._stat["drop"] += 1
 
     def _feed_loop(self) -> None:
         """喂码线程：出队 → 按源帧时间戳对齐限速 → 写入 ffmpeg stdin。
@@ -279,8 +290,24 @@ class _EucLiveSession:
                     time.sleep(min(sleep_s, 0.5))
             self._push(nal)
             self._feed_decoder(nal)
+            self._stat["fed"] += 1
+            self._nal_ring.append(_nal_type(nal))
             prev_ts = ts
             prev_wall = time.time()
+
+    def _diag_loop(self) -> None:
+        """临时诊断：每 5s 汇总队列长度与各环节计数、最新帧年龄、近段 NAL 类型。"""
+        while not self._stop.is_set():
+            time.sleep(5)
+            with self._lock:
+                age = time.time() - self._latest_ts if self._ever_decoded else -1.0
+                ring = list(self._nal_ring)
+                st = dict(self._stat)
+            _LOGGER.warning(
+                "[diag] q=%d enq=%d fed=%d jpeg=%d drop=%d age=%.1fs nal=%s",
+                self._nal_q.qsize(), st["enq"], st["fed"], st["jpeg"],
+                st["drop"], age, ring,
+            )
 
     def _restart_decoder(self) -> None:
         """解码进程崩溃后重启，并重喂最近一段 GOP 缓冲，使其尽快出帧。
@@ -379,6 +406,7 @@ class _EucLiveSession:
                         self._latest_jpeg = frame
                         self._latest_ts = now
                         self._ever_decoded = True
+                    self._stat["jpeg"] += 1
                     del buf[:end + 2]
         except OSError:
             pass
@@ -505,6 +533,11 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         self._attr_supported_features = (
             CameraEntityFeature.STREAM if self._rtsp else CameraEntityFeature(0)
         )
+
+    async def async_added_to_hass(self) -> None:
+        """诊断临时：实体加入后即后台建会话，便于自动观测内部调度计数。"""
+        await super().async_added_to_hass()
+        self.hass.async_add_executor_job(self._session.ensure_start)
 
     # ------------------------------------------------------------- 基本信息
     @property

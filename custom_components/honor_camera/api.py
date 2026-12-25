@@ -299,8 +299,7 @@ class HonorClient:
         return js.get("body") or []
 
     def get_messages(self, device_id: str, limit: int = 5) -> list[dict]:
-        if not self.token_valid:
-            self.refresh()
+        self.ensure_token()
         js = self._danale(
             "/v5/msg",
             "GetDevMsgList",
