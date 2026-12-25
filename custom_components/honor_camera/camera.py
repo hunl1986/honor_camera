@@ -338,6 +338,13 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         except requests.RequestException:
             return None
 
+    def _render_latest_jpeg(self) -> bytes | None:
+        """executor 线程内：探测 ffmpeg 并解码最新帧 JPEG。
+
+        ffmpeg 探测（subprocess）必须在 executor 线程执行，不能在事件循环里同步调用。
+        """
+        return self._session.latest_jpeg(self._get_ffmpeg())
+
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
@@ -350,8 +357,7 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
 
         # 2. 自建 EUC 隧道兜底：lazy 启动后台会话，取最新帧 JPEG
         await self.hass.async_add_executor_job(self._session.ensure_start)
-        return await self.hass.async_add_executor_job(
-            self._session.latest_jpeg, self._get_ffmpeg())
+        return await self.hass.async_add_executor_job(self._render_latest_jpeg)
 
     async def async_will_remove_from_hass(self) -> None:
         """实体卸载时关闭后台隧道会话。"""
