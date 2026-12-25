@@ -149,7 +149,7 @@ class CasLogin:
             return {"_text": r.text[:300]}
 
     @staticmethod
-    def _form(params: dict, double: tuple[str, ...] = ()) -> str:
+    def _form(params: dict) -> str:
         """拼表单体：所有值编码一次（与抓包一致；jsRemoteLogin 对 service 做白名单校验，多编一次会 10000001）。"""
         parts = []
         for k, v in params.items():
@@ -251,7 +251,6 @@ class CasLogin:
                         }
                     ),
                 },
-                double=("loginUrl", "service"),
             ),
         )
         if not info.get("pageToken"):
@@ -323,7 +322,6 @@ class CasLogin:
                     "service": self.service,
                     "ext_clientInfo": "",
                 },
-                double=("service",),
             ),
         )
         if risk.get("isNeedImageCode"):
@@ -353,7 +351,6 @@ class CasLogin:
                     "userAccount": username,
                     "password": password,
                 },
-                double=("loginUrl", "service"),
             ),
         )
 
@@ -409,7 +406,6 @@ class CasLogin:
                     "verifyUserAccount": self.masked,
                     "opType": "1",
                 },
-                double=("loginUrl", "service"),
             ),
         )
         if res.get("isSuccess") != 1:
@@ -506,7 +502,6 @@ class CasLogin:
                         }
                     ),
                 },
-                double=("loginUrl", "service"),
             ),
         )
         if not info.get("pageToken"):
@@ -537,7 +532,6 @@ class CasLogin:
                     "jsSiteID": "1",
                     "notAuthTypeRemoteLogin": "true",
                 },
-                double=("loginUrl", "service"),
             ),
         )
         if jr.get("isSuccess") != 1:

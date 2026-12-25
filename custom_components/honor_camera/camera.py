@@ -147,6 +147,7 @@ class _EucLiveSession:
         self._started = False
         self._last_error: str | None = None
         self._last_attempt = 0.0
+        self._last_decoder_restart = 0.0
         self._ffmpeg_path: str | None = None
 
     # ------------------------------------------------------------- 生命周期
@@ -214,7 +215,14 @@ class _EucLiveSession:
             self._close_tunnel()
 
     def _restart_decoder(self) -> None:
-        """解码进程崩溃后重启，并重喂最近一段 GOP 缓冲，使其尽快出帧。"""
+        """解码进程崩溃后重启，并重喂最近一段 GOP 缓冲，使其尽快出帧。
+
+        2 秒冷却：进程起不来时避免每个收帧周期反复拉起子进程。
+        """
+        now = time.time()
+        if now - self._last_decoder_restart < 2.0:
+            return
+        self._last_decoder_restart = now
         self._close_decoder()
         with self._lock:
             frames = list(self._frames)
@@ -270,8 +278,9 @@ class _EucLiveSession:
             proc.stdin.write(nal)
             proc.stdin.flush()
         except (OSError, ValueError):
-            # 管道已断：关闭解码进程，等待兜底/重连
+            # 管道已断：关闭解码进程并标记死亡，交由下一轮收帧自动重启
             self._close_decoder()
+            self._decoder_dead = True
 
     def _pump_jpeg(self) -> None:
         """从 ffmpeg stdout 切出完整 JPEG，缓存最新一帧。"""
@@ -402,6 +411,8 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
     """一台摄像机 = 一个 camera 实体，同时是该设备的门户实体。"""
 
     _attr_name = None  # 主实体：名称直接取设备名（客厅）
+    # MJPEG 快照流帧间隔：0.4s ≈ 2.5fps（后台隧道解码约 13fps，仅缓存最新帧）
+    _attr_frame_interval = 0.4
 
     stream_source = _make_stream_source()
 

@@ -221,6 +221,18 @@ class HonorClient:
             raise HonorAuthError(f"token 续期失败：{js}")
         self.access_token = data["access_token"]
         self.expire_time = int(data.get("expire_time") or 0)
+        # 轮换制下若服务端回传了新的接入凭证，一并回存，避免下次续期仍用旧键
+        if data.get("access_key"):
+            self.access_key = data["access_key"]
+        if data.get("secret_key"):
+            self.secret_key = data["secret_key"]
+        if data.get("user_id"):
+            self.user_id = data["user_id"]
+        if data.get("user_name") is not None:
+            self.user_name = data["user_name"]
+        suite = data.get("ddp_cipher_suite", data.get("ddp_suite"))
+        if suite is not None:
+            self.ddp_suite = str(suite)
 
     def ensure_token(self) -> None:
         if not self.access_token:
