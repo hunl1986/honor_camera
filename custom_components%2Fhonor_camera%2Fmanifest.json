@@ -1,0 +1,13 @@
+{
+  "domain": "honor_camera",
+  "name": "荣耀智能摄像机",
+  "codeowners": ["@hunl1986"],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/hunl1986/honor_camera",
+  "integration_type": "hub",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/hunl1986/honor_camera/issues",
+  "requirements": ["requests>=2.20,<3.0"],
+  "version": "1.6.0"
+}
