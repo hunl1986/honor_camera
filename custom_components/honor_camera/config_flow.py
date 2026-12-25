@@ -18,6 +18,7 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.core import callback
+from homeassistant.helpers import config_validation as cv
 
 from .api import (
     HonorAuthError,
@@ -187,7 +188,7 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         schema = vol.Schema(
             {
-                vol.Required("device_ids", default=list(options)): vol.MultipleSelect(
+                vol.Required("device_ids", default=list(options)): cv.multi_select(
                     options
                 )
             }
