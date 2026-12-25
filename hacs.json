@@ -1,9 +1,7 @@
 {
   "name": "荣耀智能摄像机",
   "content_in_root": false,
-  "domains": ["camera"],
-  "homeassistant": "2025.11.0",
-  "iot_class": "cloud_polling",
   "render_readme": true,
-  "country": "CN"
+  "country": "CN",
+  "homeassistant": "2025.11.0"
 }
