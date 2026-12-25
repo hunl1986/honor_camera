@@ -160,7 +160,10 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class HonorCameraOptionsFlow(config_entries.OptionsFlow):
-    """可选：填写 RTSP 地址（若日后设备开放本地取流可直连）。"""
+    """可选：填写外部桥接取流地址（rtsp:// / http MJPEG / http 快照）。
+
+    未填时集成在后台自建 EUC 私有隧道取流，ffmpeg 解码出快照；填了桥接地址则优先走桥接。
+    """
 
     def __init__(self, config_entry) -> None:
         self._entry = config_entry

@@ -389,7 +389,3 @@ class HonorClient:
             7003,
         )
         return js.get("body") or []
-
-
-def _dumps(obj) -> str:  # pragma: no cover - 调试用
-    return json.dumps(obj, ensure_ascii=False)

@@ -53,7 +53,7 @@
     "step": {
       "init": {
         "title": "可选设置",
-        "description": "本机型云端不下发 RTSP/HLS（GetWatchUrl → 100037），SDK 只走 P2P 私有隧道。若你已用「App 转码网关」把画面转成本地 rtsp:// 或 http://，填在下面即可直接出画面；只有 http 快照地址时也能显示静帧。",
+        "description": "云端不下发 RTSP/HLS（GetWatchUrl → 100037）。未填桥接地址时，集成会在后台自建 EUC 私有隧道：两层 AES-CBC 解密 + PKCS7 剥离 + ts/seq 重组为 HEVC，再由 ffmpeg 解出快照；填了 rtsp:// 或 http:// 桥接/MJPEG 地址则优先走桥接。",
         "data": {
           "bridge_url": "桥接取流地址（rtsp://… 或 http://…MJPEG，可留空）",
           "snapshot_url": "快照地址（http://…jpg，可留空）",

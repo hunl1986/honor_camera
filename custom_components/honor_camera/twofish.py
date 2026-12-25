@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""纯 Python Twofish-256（ECB 块加解密 + CBC 零 IV），无第三方依赖。
-移植自标准 JS 实现（P0/P1/MDS/f32/fe32/密钥调度）。命令链 Twofish-CBC 用。
+"""纯 Python Twofish-256（ECB / CBC 块加解密 + PKCS7），无第三方依赖。
+移植自标准 JS 实现（P0/P1/MDS/f32/fe32/密钥调度）。命令信令链使用 ECB 模式。
 """
 import struct
 

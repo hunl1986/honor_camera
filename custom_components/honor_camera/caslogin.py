@@ -329,7 +329,7 @@ class CasLogin:
         if risk.get("isNeedImageCode"):
             raise CaptchaRequired("华为风控要求图形验证码")
         if risk.get("isSuccess") != 1:
-            raise RuntimeError(f"chkRisk 异常：{str(risk)[:200]}")
+            raise CasError(f"chkRisk 异常：{str(risk)[:200]}")
 
         # 点击提交埋点
         self._cas_post(

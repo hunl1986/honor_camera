@@ -46,6 +46,8 @@ def _nal_type(nal: bytes) -> int:
     """返回 HEVC NAL 类型；非标准起始码返回 -1。"""
     if len(nal) >= 6 and nal[:4] == b"\x00\x00\x00\x01":
         return (nal[4] >> 1) & 0x3F
+    if len(nal) >= 5 and nal[:3] == b"\x00\x00\x01":
+        return (nal[3] >> 1) & 0x3F
     return -1
 
 
