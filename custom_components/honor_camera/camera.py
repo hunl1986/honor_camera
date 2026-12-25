@@ -42,6 +42,13 @@ UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.1
 # HEVC NAL 类型
 _VPS, _SPS, _PPS, _IDR_W = 32, 33, 34, 19
 
+# 目标出流帧率：4fps。前端 MJPEG 轮询间隔 0.25s；后端解码侧按略密的间隔均匀
+# 抽帧刷新缓存，避免裸流无 PTS、ffmpeg 成批突发吐帧导致画面忽快忽慢/跳帧。
+TARGET_FPS = 4.0
+TARGET_FRAME_INTERVAL = 1.0 / TARGET_FPS  # 0.25s
+# 后端缓存节流略密于前端轮询，保证每一轮前端都能取到较新的帧
+_CACHE_INTERVAL = 0.22
+
 
 def _nal_type(nal: bytes) -> int:
     """返回 HEVC NAL 类型；非标准起始码返回 -1。"""
@@ -136,6 +143,7 @@ class _EucLiveSession:
         self._frames: list[bytes] = []
         self._latest_jpeg: bytes | None = None
         self._latest_ts = 0.0
+        self._last_cache_ts = 0.0
         self._ever_decoded = False
         self._stderr_tail = ""
         self._decoder_dead = False
@@ -303,10 +311,15 @@ class _EucLiveSession:
                     if end < 0:
                         break
                     frame = bytes(buf[start:end + 2])
+                    now = time.time()
                     with self._lock:
-                        self._latest_jpeg = frame
-                        self._latest_ts = time.time()
-                        self._ever_decoded = True
+                        # 均匀节流：距上次入缓存不足一个间隔则丢弃该帧，使缓存以
+                        # 稳定节奏刷新；首帧（_last_cache_ts=0）立即入缓存。
+                        if now - self._last_cache_ts >= _CACHE_INTERVAL:
+                            self._latest_jpeg = frame
+                            self._latest_ts = now
+                            self._last_cache_ts = now
+                            self._ever_decoded = True
                     del buf[:end + 2]
         except OSError:
             pass
@@ -411,8 +424,8 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
     """一台摄像机 = 一个 camera 实体，同时是该设备的门户实体。"""
 
     _attr_name = None  # 主实体：名称直接取设备名（客厅）
-    # MJPEG 快照流帧间隔：0.4s ≈ 2.5fps（后台隧道解码约 13fps，仅缓存最新帧）
-    _attr_frame_interval = 0.4
+    # MJPEG 快照流帧间隔：0.25s = 4fps（后端按 0.22s 均匀抽帧供帧）
+    _attr_frame_interval = TARGET_FRAME_INTERVAL
 
     stream_source = _make_stream_source()
 
