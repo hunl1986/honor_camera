@@ -55,10 +55,13 @@ class HonorCoordinator(DataUpdateCoordinator[HonorData]):
 
     def _fetch(self) -> tuple[HonorData, dict]:
         data = HonorData()
-        devices = self.client.get_devices()
-        for dev in devices:
+        selected = set(self.entry.data.get("device_ids") or [])
+        for dev in self.client.get_devices():
             did = dev.get("device_id")
             if not did:
+                continue
+            # 配置流里用户勾选过的设备才纳入；老条目无 device_ids 视为全部
+            if selected and did not in selected:
                 continue
             data.devices[did] = dev
             try:

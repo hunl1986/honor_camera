@@ -85,20 +85,28 @@ def _make_stream_source() -> object:
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-    coordinator: HonorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    try:
+        coordinator: HonorCoordinator = hass.data[DOMAIN][entry.entry_id]
+    except (KeyError, AttributeError):
+        _LOGGER.error("camera 平台未找到协调器数据，无法注册视频实体")
+        return
+
     known: set[str] = set()
 
     @callback
     def _add_new_entities() -> None:
         """首次 + 之后轮询发现新摄像机时，自动补出对应设备。"""
-        new_entities = []
-        for device_id, dev in (coordinator.data.devices or {}).items():
-            if device_id in known:
-                continue
-            known.add(device_id)
-            new_entities.append(HonorCameraEntity(coordinator, entry, device_id, dev))
-        if new_entities:
-            async_add_entities(new_entities)
+        try:
+            new_entities = []
+            for device_id, dev in (coordinator.data.devices or {}).items():
+                if device_id in known:
+                    continue
+                known.add(device_id)
+                new_entities.append(HonorCameraEntity(coordinator, entry, device_id, dev))
+            if new_entities:
+                async_add_entities(new_entities)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("camera 实体注册失败")
 
     _add_new_entities()
     entry.async_on_unload(coordinator.async_add_listener(_add_new_entities))
@@ -254,7 +262,18 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         self._entry = entry
         self._attr_unique_id = f"{device_id}_camera"
         self._session = _EucLiveSession(coordinator, device_id)
-        self._ffmpeg = _find_ffmpeg()
+        # ffmpeg 路径惰性探测：避免在实体构造（事件循环）里同步跑子进程
+        self._ffmpeg: str | None = None
+        self._ffmpeg_checked = False
+        self._attr_supported_features = (
+            CameraEntityFeature.STREAM if self._rtsp else CameraEntityFeature(0)
+        )
+
+    def _get_ffmpeg(self) -> str | None:
+        if not self._ffmpeg_checked:
+            self._ffmpeg = _find_ffmpeg()
+            self._ffmpeg_checked = True
+        return self._ffmpeg
 
     # ------------------------------------------------------------- 基本信息
     @property
@@ -271,10 +290,6 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         if self._bridge.lower().startswith("rtsp://"):
             return self._bridge
         return (self._entry.options.get("rtsp_url") or "").strip()
-
-    @property
-    def supported_features(self) -> CameraEntityFeature:
-        return CameraEntityFeature.STREAM if self._rtsp else CameraEntityFeature(0)
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -336,7 +351,7 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         # 2. 自建 EUC 隧道兜底：lazy 启动后台会话，取最新帧 JPEG
         await self.hass.async_add_executor_job(self._session.ensure_start)
         return await self.hass.async_add_executor_job(
-            self._session.latest_jpeg, self._ffmpeg)
+            self._session.latest_jpeg, self._get_ffmpeg())
 
     async def async_will_remove_from_hass(self) -> None:
         """实体卸载时关闭后台隧道会话。"""

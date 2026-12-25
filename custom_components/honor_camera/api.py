@@ -71,6 +71,7 @@ class HonorClient:
         self.user_name = ""
         self.app_did = ""
         self.expire_time = 0
+        self.device_ids: list[str] = []
 
     # ------------------------------------------------------------------ 状态
     def load_state(self, data: dict) -> None:
@@ -82,6 +83,7 @@ class HonorClient:
         self.user_name = data.get("user_name") or ""
         self.app_did = data.get("app_did") or ""
         self.expire_time = int(data.get("expire_time") or 0)
+        self.device_ids = list(data.get("device_ids") or [])
         self.username = data.get("username") or self.username
         prof = data.get("profile")
         if isinstance(prof, dict) and prof.get("fp"):
@@ -98,6 +100,7 @@ class HonorClient:
             "user_name": self.user_name,
             "app_did": self.app_did,
             "expire_time": self.expire_time,
+            "device_ids": self.device_ids,
         }
         if self.profile:
             out["profile"] = self.profile

@@ -51,6 +51,8 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._username = ""
         self._password = ""
         self._masked = ""
+        self._devices: list[dict] = []
+        self._selected: list[str] = []
 
     # ---------------------------------------------------------------- 入口
     async def async_step_user(self, user_input=None):
@@ -70,7 +72,11 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._masked = await self.hass.async_add_executor_job(
                     client.login_start, self._username, self._password
                 )
-                return await self._async_create(client)
+                self._client = client
+                self._devices = await self.hass.async_add_executor_job(client.get_devices)
+                if not self._devices:
+                    return await self._async_create(client)
+                return await self.async_step_devices()
             except HonorSmsRequired as err:
                 self._client = client
                 self._masked = err.masked or self._masked
@@ -95,7 +101,12 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 await self.hass.async_add_executor_job(
                     self._client.login_verify, user_input["code"].strip()
                 )
-                return await self._async_create(self._client)
+                self._devices = await self.hass.async_add_executor_job(
+                    self._client.get_devices
+                )
+                if not self._devices:
+                    return await self._async_create(self._client)
+                return await self.async_step_devices()
             except HonorAuthError:
                 errors["base"] = "invalid_code"
             except HonorError as err:
@@ -125,9 +136,12 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             client.username = client.user_name or client.user_id[:8]
             try:
                 await self.hass.async_add_executor_job(client.refresh)
-                await self.hass.async_add_executor_job(client.get_devices)
+                self._client = client
+                self._devices = await self.hass.async_add_executor_job(client.get_devices)
                 self._username = client.username
-                return await self._async_create(client)
+                if not self._devices:
+                    return await self._async_create(client)
+                return await self.async_step_devices()
             except HonorAuthError as err:
                 _LOGGER.warning("凭据校验失败：%s", err)
                 errors["base"] = "invalid_creds"
@@ -139,6 +153,48 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "unknown"
 
         return self.async_show_form(step_id="creds", data_schema=STEP_CREDS, errors=errors)
+
+    # -------------------------------------------------- 路径三：勾选设备
+    def _device_options(self) -> dict[str, str]:
+        """设备下拉选项：device_id -> 「备注名（在线/离线）」。"""
+        options: dict[str, str] = {}
+        for dev in self._devices:
+            did = dev.get("device_id")
+            if not did:
+                continue
+            name = (
+                dev.get("like_name")
+                or dev.get("device_name")
+                or f"摄像机 {did[-4:].upper()}"
+            )
+            online = "在线" if dev.get("online") else "离线"
+            options[did] = f"{name}（{online}）"
+        return options
+
+    async def async_step_devices(self, user_input=None):
+        """列出账号下的摄像机，让用户勾选要添加的设备（默认全选）。"""
+        errors: dict[str, str] = {}
+        options = self._device_options()
+        if user_input is not None:
+            selected = list(user_input.get("device_ids") or [])
+            if not selected:
+                errors["base"] = "no_device"
+            else:
+                self._selected = selected
+                if self._client is not None:
+                    self._client.device_ids = selected
+                return await self._async_create(self._client)
+
+        schema = vol.Schema(
+            {
+                vol.Required("device_ids", default=list(options)): vol.MultipleSelect(
+                    options
+                )
+            }
+        )
+        return self.async_show_form(
+            step_id="devices", data_schema=schema, errors=errors
+        )
 
     # ---------------------------------------------------------------- 收尾
     async def _async_create(self, client: HonorClient):
