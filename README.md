@@ -2,7 +2,7 @@
 
 > 基于荣耀 / 华为智选智能摄像机官方 App（大拿 Danale OEM，包名 `com.huawei.ipc_honor`）协议复刻的 Home Assistant 自定义集成。
 
-通过华为 CAS 账号登录大拿云，拉取账号下的摄像机列表与告警消息；实时画面不走云端转推流，而是在后台自建大拿 EUC 私有隧道，复刻命令握手与两层媒体加密链路，重组出 HEVC 裸流并由 ffmpeg 解码出快照。
+通过华为 CAS 账号登录大拿云，拉取账号下的摄像机列表与告警消息；实时画面不走云端转推流，而是在后台自建大拿 EUC 私有隧道，复刻命令握手与两层媒体加密链路，重组出 HEVC 裸流，由后台常驻 ffmpeg 管道持续解码并缓存最新帧。
 
 ## 功能
 
@@ -13,7 +13,7 @@
 - **设备与告警轮询**：`MyAllDeviceList`（设备列表）、`GetDevMsgList`（告警消息），默认 60 秒轮询一次。
 - **实时画面（自建 EUC 隧道兜底）**
   - 选项里填了 `rtsp_url` / `bridge_url` / `snapshot_url` 时优先走桥接 / 快照地址。
-  - 未填桥接地址时，集成在后台自建 EUC 私有隧道：`RelayInit → EchoTest → StartVideo → DevEucHb 心跳`，媒体帧经两层 AES-128-CBC 解密、剥离 PKCS7 填充、按时间戳 / 片序号重组为完整 HEVC NAL，再由 ffmpeg 解出最新帧 JPEG 快照。
+  - 未填桥接地址时，集成在后台自建 EUC 私有隧道：`RelayInit → EchoTest → StartVideo → DevEucHb 心跳`，媒体帧经两层 AES-128-CBC 解密、剥离 PKCS7 填充、按时间戳 / 片序号重组为完整 HEVC NAL；后台常驻一条 ffmpeg 管道持续解码，快照回读最新帧 JPEG，不再每次取图重开进程。
 - **实体平台**
   - `camera`：摄像机实体（快照出图）。
   - `binary_sensor`：在线状态（CONNECTIVITY）、移动侦测（MOTION）。
@@ -75,7 +75,7 @@
 
 ## 已知限制
 
-- 自建隧道当前只输出 **ffmpeg 解码的 JPEG 快照**，未向 HA 暴露实时 WebRTC / RTSP 流源；界面刷新时按最新帧出图。
+- 自建隧道当前只输出 **ffmpeg 解码的 JPEG 快照**，未向 HA 暴露实时 WebRTC / RTSP 流源；后台常驻解码并缓存最新帧，界面按轮询间隔回读最新帧出图。
 - 实时画面依赖设备在线、大拿 relay 可达；握手或解码失败时实体如实返回空画面，不伪造图像。
 - 协议为逆向复刻，可能随官方 App / 服务端更新而失效；图形验证码风控需先在手机 App 正常登录一次后再重试。
 
@@ -96,7 +96,7 @@ custom_components/honor_camera/
 ├── config_flow.py       # 配置流程（账号密码 / 凭据 / 选项）
 ├── coordinator.py       # 数据协调器：轮询设备与告警
 ├── entity.py            # 公共设备实体基类
-├── camera.py            # camera 实体 + 后台 EUC 会话 / ffmpeg 快照
+├── camera.py            # camera 实体 + 后台 EUC 会话 / 常驻 ffmpeg 管道解码
 ├── binary_sensor.py     # 在线状态 / 移动侦测实体
 ├── sensor.py            # 最近告警时间实体
 ├── euc.py               # EUC 隧道：命令握手、两层 AES-CBC、帧重组

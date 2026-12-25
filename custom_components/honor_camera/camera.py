@@ -7,7 +7,8 @@
     两层 AES-CBC（PBKDF2-HMAC-SHA256 派生一层 key/iv，每片会话包解二层 key/iv），
     二层块剥离 PKCS7 填充后按 ts/seq 重组为完整 HEVC NAL。
   * 本实体通过 ``EucTunnel`` 在后台 executor 线程自建隧道、消费 ``iter_nals()`` 产出
-    的 HEVC 裸帧；快照（``async_camera_image``）用 ffmpeg 把最近可解码片段解成 JPEG。
+    的 HEVC 裸帧；后台常驻一条 ffmpeg 管道持续解码并缓存最新 JPEG，快照
+    （``async_camera_image``）直接回读缓存，不再每次取图重开进程或从整段 GOP 重解码。
   * 仍优先使用用户在「选项」里配置的 rtsp/bridge/snapshot 地址；自建会话仅作兜底，
     任何握手/解码失败都如实返回 None，不伪造画面。
 """
@@ -113,25 +114,40 @@ async def async_setup_entry(
 
 
 class _EucLiveSession:
-    """后台持有一条 EUC 隧道，持续收 HEVC NAL 并维护最近可解码片段。
+    """后台持有一条 EUC 隧道，持续收 HEVC NAL，常驻 ffmpeg 管道解码并缓存最新帧。
+
+    解码链路：``iter_nals()`` 产出的裸 HEVC NAL 持续写入一条常驻 ffmpeg 进程的
+    stdin（``-f hevc``），stdout 以 MJPEG 帧序列吐出；读线程按 SOI(FFD8)/EOI(FFD9)
+    切帧并原子更新最新一帧。``latest_jpeg`` 只回读缓存字节，不再每次取图重开进程、
+    写临时文件或从整段 GOP 头重解码。
 
     全部网络/解码异常在内部吞掉并记录日志；对外只暴露最新 JPEG 或 None，
     绝不向实体泄露未捕获的隧道错误。
     """
 
     MAX_QUEUED = 64
+    # 缓存帧视为新鲜的最长秒数；超过则回退一次性兜底解码
+    _JPEG_TTL = 5.0
 
     def __init__(self, coordinator: HonorCoordinator, device_id: str) -> None:
         self._coordinator = coordinator
         self._device_id = device_id
         self._lock = threading.Lock()
         self._frames: list[bytes] = []
+        self._latest_jpeg: bytes | None = None
+        self._latest_ts = 0.0
+        self._ever_decoded = False
+        self._stderr_tail = ""
+        self._decoder_dead = False
         self._tunnel = None
         self._thread: threading.Thread | None = None
+        self._ffmpeg: subprocess.Popen | None = None
+        self._reader: threading.Thread | None = None
         self._stop = threading.Event()
         self._started = False
         self._last_error: str | None = None
         self._last_attempt = 0.0
+        self._ffmpeg_path: str | None = None
 
     # ------------------------------------------------------------- 生命周期
     def ensure_start(self) -> None:
@@ -170,12 +186,18 @@ class _EucLiveSession:
         tunnel = self._tunnel
         if tunnel is None:
             return
+        # ffmpeg 探测放在后台线程，避免在事件循环里同步起子进程
+        self._ffmpeg_path = _find_ffmpeg()
+        self._start_decoder()
         last_hb = time.time()
         try:
             for nal in tunnel.iter_nals():
                 if self._stop.is_set():
                     break
+                if self._decoder_dead:
+                    self._restart_decoder()
                 self._push(nal)
+                self._feed_decoder(nal)
                 now = time.time()
                 if now - last_hb >= 2.0:
                     try:
@@ -188,7 +210,100 @@ class _EucLiveSession:
         except Exception as err:  # noqa: BLE001
             self._last_error = f"{type(err).__name__}: {err}"
         finally:
+            self._close_decoder()
             self._close_tunnel()
+
+    def _restart_decoder(self) -> None:
+        """解码进程崩溃后重启，并重喂最近一段 GOP 缓冲，使其尽快出帧。"""
+        self._close_decoder()
+        with self._lock:
+            frames = list(self._frames)
+        self._start_decoder()
+        for nal in frames:
+            self._feed_decoder(nal)
+
+    # ------------------------------------------------------------- 解码管道
+    def _start_decoder(self) -> None:
+        """启动常驻 ffmpeg：stdin 收裸 HEVC，stdout 出 MJPEG 帧流。"""
+        if self._ffmpeg_path is None:
+            return
+        try:
+            self._ffmpeg = subprocess.Popen(
+                [
+                    self._ffmpeg_path, "-y", "-v", "error",
+                    "-f", "hevc", "-i", "-",
+                    "-an", "-f", "image2pipe", "-vcodec", "mjpeg",
+                    "-q:v", "5", "-",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._reader = threading.Thread(
+                target=self._pump_jpeg, name=f"honor-dec-{self._device_id[-6:]}",
+                daemon=True)
+            self._reader.start()
+            threading.Thread(
+                target=self._drain_stderr, name=f"honor-err-{self._device_id[-6:]}",
+                daemon=True).start()
+        except OSError as err:
+            self._ffmpeg = None
+            self._last_error = f"ffmpeg 启动失败：{err}"
+
+    def _drain_stderr(self) -> None:
+        """后台收集 ffmpeg 最后一段报错，便于在实体属性里诊断。"""
+        proc = self._ffmpeg
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            data = proc.stderr.read()
+            tail = data.decode("utf-8", "replace")[-200:] if data else ""
+            if tail:
+                self._stderr_tail = tail
+        except OSError:
+            pass
+
+    def _feed_decoder(self, nal: bytes) -> None:
+        proc = self._ffmpeg
+        if proc is None or proc.stdin is None:
+            return
+        try:
+            proc.stdin.write(nal)
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            # 管道已断：关闭解码进程，等待兜底/重连
+            self._close_decoder()
+
+    def _pump_jpeg(self) -> None:
+        """从 ffmpeg stdout 切出完整 JPEG，缓存最新一帧。"""
+        proc = self._ffmpeg
+        if proc is None or proc.stdout is None:
+            return
+        buf = bytearray()
+        try:
+            while not self._stop.is_set():
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    start = buf.find(b"\xff\xd8")
+                    if start < 0:
+                        buf = bytearray()
+                        break
+                    end = buf.find(b"\xff\xd9", start)
+                    if end < 0:
+                        break
+                    frame = bytes(buf[start:end + 2])
+                    with self._lock:
+                        self._latest_jpeg = frame
+                        self._latest_ts = time.time()
+                        self._ever_decoded = True
+                    del buf[:end + 2]
+        except OSError:
+            pass
+        self._decoder_dead = True
+        if self._stderr_tail:
+            self._last_error = f"ffmpeg: {self._stderr_tail}"
 
     def _push(self, nal: bytes) -> None:
         t = _nal_type(nal)
@@ -200,11 +315,25 @@ class _EucLiveSession:
             if len(self._frames) > self.MAX_QUEUED:
                 self._frames = self._frames[-self.MAX_QUEUED:]
 
-    def latest_jpeg(self, ffmpeg: str | None) -> bytes | None:
-        """把缓冲片段交给 ffmpeg 解出最新一帧 JPEG。"""
+    def latest_jpeg(self) -> bytes | None:
+        """返回后台已解码的最新帧；缓存为空/过期时走一次性兜底解码。"""
+        with self._lock:
+            jpeg = self._latest_jpeg
+            fresh = self._latest_jpeg is not None and \
+                time.time() - self._latest_ts <= self._JPEG_TTL
+            ever = self._ever_decoded
+        if jpeg is not None and fresh:
+            return jpeg
+        # 解码管道存活但首帧尚未产出：等待管道出帧，不反复起兜底子进程
+        if self._ffmpeg is not None and not ever and not self._decoder_dead:
+            return None
+        return self._decode_fallback()
+
+    def _decode_fallback(self) -> bytes | None:
+        """兜底：管道尚未出帧或已断时，用缓冲片段一次性解出一帧 JPEG。"""
         with self._lock:
             h265 = b"".join(self._frames)
-        if not h265 or ffmpeg is None:
+        if not h265 or self._ffmpeg_path is None:
             return None
         tmp = None
         try:
@@ -212,8 +341,9 @@ class _EucLiveSession:
                 tmp = fh.name
                 fh.write(h265)
             r = subprocess.run(
-                [ffmpeg, "-y", "-v", "error", "-f", "hevc", "-i", tmp,
-                 "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                [self._ffmpeg_path, "-y", "-v", "error", "-f", "hevc", "-i", tmp,
+                 "-frames:v", "1", "-an", "-f", "image2pipe",
+                 "-vcodec", "mjpeg", "-"],
                 capture_output=True, timeout=10,
             )
             if r.returncode == 0 and r.stdout[:2] == b"\xff\xd8":
@@ -231,7 +361,28 @@ class _EucLiveSession:
 
     def close(self) -> None:
         self._stop.set()
+        self._close_decoder()
         self._close_tunnel()
+
+    def _close_decoder(self) -> None:
+        if self._ffmpeg is not None:
+            try:
+                if self._ffmpeg.stdin is not None:
+                    self._ffmpeg.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._ffmpeg.kill()
+            except OSError:
+                pass
+            try:
+                self._ffmpeg.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            self._ffmpeg = None
+        self._reader = None
+        self._decoder_dead = False
+        self._stderr_tail = ""
 
     def _close_tunnel(self) -> None:
         if self._tunnel is not None:
@@ -262,18 +413,9 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         self._entry = entry
         self._attr_unique_id = f"{device_id}_camera"
         self._session = _EucLiveSession(coordinator, device_id)
-        # ffmpeg 路径惰性探测：避免在实体构造（事件循环）里同步跑子进程
-        self._ffmpeg: str | None = None
-        self._ffmpeg_checked = False
         self._attr_supported_features = (
             CameraEntityFeature.STREAM if self._rtsp else CameraEntityFeature(0)
         )
-
-    def _get_ffmpeg(self) -> str | None:
-        if not self._ffmpeg_checked:
-            self._ffmpeg = _find_ffmpeg()
-            self._ffmpeg_checked = True
-        return self._ffmpeg
 
     # ------------------------------------------------------------- 基本信息
     @property
@@ -309,7 +451,7 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
                 "stream_note": (
                     "已配置桥接地址，画面由厂商 SDK 转发" if self._bridge
                     else "客户端自建 EUC 隧道取流：两层 AES-CBC 解密 + PKCS7 剥离 + "
-                    "ts/seq 重组为 HEVC；快照由 ffmpeg 解码最新帧。"
+                    "ts/seq 重组为 HEVC；后台常驻 ffmpeg 管道持续解码，快照回读最新帧。"
                 ),
             }
         )
@@ -339,11 +481,12 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
             return None
 
     def _render_latest_jpeg(self) -> bytes | None:
-        """executor 线程内：探测 ffmpeg 并解码最新帧 JPEG。
+        """executor 线程内：回读后台解码缓存的最新帧 JPEG。
 
-        ffmpeg 探测（subprocess）必须在 executor 线程执行，不能在事件循环里同步调用。
+        ffmpeg 探测/子进程都在后台会话线程内完成，这里只做缓存读取，不在事件
+        循环里做任何阻塞调用。
         """
-        return self._session.latest_jpeg(self._get_ffmpeg())
+        return self._session.latest_jpeg()
 
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
