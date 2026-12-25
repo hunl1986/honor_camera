@@ -9,8 +9,9 @@
   * 本实体通过 ``EucTunnel`` 在后台 executor 线程自建隧道、消费 ``iter_nals()`` 产出
     的 HEVC 裸帧；后台常驻一条 ffmpeg 管道持续解码并缓存最新 JPEG，快照
     （``async_camera_image``）直接回读缓存，不再每次取图重开进程或从整段 GOP 重解码。
-  * 仍优先使用用户在「选项」里配置的 rtsp/bridge/snapshot 地址；自建会话仅作兜底，
-    任何握手/解码失败都如实返回 None，不伪造画面。
+  * 取流方式由「选项」``stream_mode`` 决定：``cloud`` 云端转推流（ffmpeg 拉取
+    GetWatchUrl 下发的 pull_url）；``euc`` 自建 EUC 私有隧道（默认）。两类会话对外
+    接口一致，任何握手/取流/解码失败都如实返回 None，不伪造画面。
 """
 
 from __future__ import annotations
@@ -25,21 +26,23 @@ import threading
 import time
 from collections import deque
 
-import requests
-
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .api import HonorError
+from .const import (
+    DOMAIN,
+    MODE_CLOUD,
+    MODE_EUC,
+    resolve_stream_mode,
+)
 from .coordinator import HonorCoordinator, alarm_timestamp
 from .entity import HonorDeviceEntity
 from .euc import EucError
 
 _LOGGER = logging.getLogger(__name__)
-
-UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15"
 
 # HEVC NAL 类型
 _VPS, _SPS, _PPS, _IDR_W = 32, 33, 34, 19
@@ -513,6 +516,184 @@ class _EucLiveSession:
         return self._last_error
 
 
+class _CloudPullSession:
+    """云端转推流会话：ffmpeg 直接拉取云端 pull_url，stdout 出 MJPEG 缓存最新帧。
+
+    对外接口与 ``_EucLiveSession`` 一致：``ensure_start`` / ``latest_jpeg`` /
+    ``close`` / ``last_error``，便于实体按取流方式无缝替换。拉流地址由
+    ``HonorClient.get_cloud_pull_url`` 取得（CheckDeviceStreamType + GetWatchUrl）。
+    """
+
+    _JPEG_TTL = 5.0
+
+    def __init__(self, coordinator: HonorCoordinator, device_id: str) -> None:
+        self._coordinator = coordinator
+        self._device_id = device_id
+        self._lock = threading.Lock()
+        self._latest_jpeg: bytes | None = None
+        self._latest_ts = 0.0
+        self._ever_decoded = False
+        self._stderr_tail = ""
+        self._decoder_dead = False
+        self._ffmpeg: subprocess.Popen | None = None
+        self._reader: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._started = False
+        self._last_error: str | None = None
+        self._last_attempt = 0.0
+        self._ffmpeg_path: str | None = None
+        self._url: str | None = None
+        self._watch_type: int | None = None
+
+    # ------------------------------------------------------------- 生命周期
+    def ensure_start(self) -> None:
+        """在 executor 线程内 lazy 取拉流地址 + 起 ffmpeg；冷却期内不重复尝试。"""
+        if self._stop.is_set():
+            return
+        now = time.time()
+        # 已建连但解码进程掉线：过冷却后重启，避免反复拉起子进程。
+        if self._started:
+            if self._decoder_dead and now - self._last_attempt >= 5.0:
+                self._close_decoder()
+                self._start_decoder()
+                self._last_attempt = now
+            return
+        if now - self._last_attempt < 8.0:
+            return
+        self._last_attempt = now
+        try:
+            self._url, self._watch_type = self._coordinator.client.get_cloud_pull_url(
+                self._device_id)
+            self._ffmpeg_path = _find_ffmpeg()
+            self._start_decoder()
+            self._started = True
+            self._last_error = None
+        except HonorError as err:
+            self._last_error = f"{type(err).__name__}: {err}"
+            _LOGGER.warning("云端转推流未就绪：%s", self._last_error)
+        except Exception as err:  # noqa: BLE001
+            self._last_error = f"{type(err).__name__}: {err}"
+            _LOGGER.warning("云端转推流启动异常：%s", self._last_error)
+
+    # ------------------------------------------------------------- 解码管道
+    def _start_decoder(self) -> None:
+        if self._ffmpeg_path is None or not self._url:
+            return
+        try:
+            self._ffmpeg = subprocess.Popen(
+                [
+                    self._ffmpeg_path, "-y", "-v", "error",
+                    "-rw_timeout", "10000000",
+                    "-i", self._url,
+                    "-an", "-vf", f"scale={_OUTPUT_WIDTH}:-2",
+                    "-f", "image2pipe", "-vcodec", "mjpeg",
+                    "-q:v", "5", "-",
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._reader = threading.Thread(
+                target=self._pump_jpeg, name=f"honor-cloud-{self._device_id[-6:]}",
+                daemon=True)
+            self._reader.start()
+            threading.Thread(
+                target=self._drain_stderr,
+                name=f"honor-cloud-err-{self._device_id[-6:]}",
+                daemon=True).start()
+        except OSError as err:
+            self._ffmpeg = None
+            self._last_error = f"ffmpeg 启动失败：{err}"
+
+    def _drain_stderr(self) -> None:
+        proc = self._ffmpeg
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            data = proc.stderr.read()
+            tail = data.decode("utf-8", "replace")[-200:] if data else ""
+            if tail:
+                self._stderr_tail = tail
+        except OSError:
+            pass
+
+    def _pump_jpeg(self) -> None:
+        proc = self._ffmpeg
+        if proc is None or proc.stdout is None:
+            return
+        buf = bytearray()
+        try:
+            while not self._stop.is_set():
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    start = buf.find(b"\xff\xd8")
+                    if start < 0:
+                        buf = bytearray()
+                        break
+                    end = buf.find(b"\xff\xd9", start)
+                    if end < 0:
+                        break
+                    frame = bytes(buf[start:end + 2])
+                    now = time.time()
+                    with self._lock:
+                        self._latest_jpeg = frame
+                        self._latest_ts = now
+                        self._ever_decoded = True
+                    del buf[:end + 2]
+        except OSError:
+            pass
+        self._decoder_dead = True
+        if self._stderr_tail:
+            self._last_error = f"ffmpeg: {self._stderr_tail}"
+
+    def latest_jpeg(self) -> bytes | None:
+        with self._lock:
+            jpeg = self._latest_jpeg
+            fresh = self._latest_jpeg is not None and \
+                time.time() - self._latest_ts <= self._JPEG_TTL
+        if jpeg is not None and fresh:
+            return jpeg
+        return None
+
+    def close(self) -> None:
+        self._stop.set()
+        self._close_decoder()
+
+    def _close_decoder(self) -> None:
+        if self._ffmpeg is not None:
+            try:
+                if self._ffmpeg.stdin is not None:
+                    self._ffmpeg.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._ffmpeg.kill()
+            except OSError:
+                pass
+            try:
+                self._ffmpeg.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            self._ffmpeg = None
+        self._reader = None
+        self._decoder_dead = False
+        self._stderr_tail = ""
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    @property
+    def url(self) -> str | None:
+        return self._url
+
+    @property
+    def watch_type(self) -> int | None:
+        return self._watch_type
+
+
 class HonorCameraEntity(HonorDeviceEntity, Camera):
     """一台摄像机 = 一个 camera 实体，同时是该设备的门户实体。"""
 
@@ -529,31 +710,28 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         Camera.__init__(self)
         self._entry = entry
         self._attr_unique_id = f"{device_id}_camera"
-        self._session = _EucLiveSession(coordinator, device_id)
+        self._mode = resolve_stream_mode(entry.options, device_id)
+        if self._mode == MODE_CLOUD:
+            self._session: object = _CloudPullSession(coordinator, device_id)
+        else:
+            self._session = _EucLiveSession(coordinator, device_id)
         self._attr_supported_features = (
             CameraEntityFeature.STREAM if self._rtsp else CameraEntityFeature(0)
         )
 
     async def async_added_to_hass(self) -> None:
-        """诊断临时：实体加入后即后台建会话，便于自动观测内部调度计数。"""
+        """实体加入后即后台建会话，便于自动观测内部调度计数。"""
         await super().async_added_to_hass()
         self.hass.async_add_executor_job(self._session.ensure_start)
 
     # ------------------------------------------------------------- 基本信息
     @property
-    def _bridge(self) -> str:
-        """桥接取流地址：厂商 SDK（手机/模拟器里的 App）转发出来的 rtsp:// 或 http://。"""
-        return (self._entry.options.get("bridge_url") or "").strip()
-
-    @property
-    def _snapshot(self) -> str:
-        return (self._entry.options.get("snapshot_url") or "").strip()
-
-    @property
     def _rtsp(self) -> str:
-        if self._bridge.lower().startswith("rtsp://"):
-            return self._bridge
-        return (self._entry.options.get("rtsp_url") or "").strip()
+        """仅云端转推流且拉流地址为 rtsp:// 时作为 HA stream 源。"""
+        if self._mode == MODE_CLOUD and getattr(self._session, "url", None):
+            url = self._session.url
+            return url if url.lower().startswith("rtsp://") else ""
+        return ""
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -568,10 +746,12 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
                 "last_alarm": last_ts.isoformat() if last_ts else None,
                 "last_alarm_snapshot_path": last.get("att_path")
                 or last.get("save_path"),
-                "bridge_url": self._bridge or None,
-                "snapshot_url": self._snapshot or None,
+                "stream_mode": self._mode,
+                "cloud_url": getattr(self._session, "url", None),
+                "watch_type": getattr(self._session, "watch_type", None),
                 "stream_note": (
-                    "已配置桥接地址，画面由厂商 SDK 转发" if self._bridge
+                    "云端转推流：ffmpeg 拉取云端 pull_url 解码出快照"
+                    if self._mode == MODE_CLOUD
                     else "客户端自建 EUC 隧道取流：两层 AES-CBC 解密 + PKCS7 剥离 + "
                     "ts/seq 重组为 HEVC；后台常驻 ffmpeg 管道持续解码，快照回读最新帧。"
                 ),
@@ -582,26 +762,6 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
         return attrs
 
     # --------------------------------------------------------------- 取流
-    def _fetch_jpeg(self, url: str) -> bytes | None:
-        """从 http 快照 / MJPEG 流里取一帧 JPEG。"""
-        try:
-            r = requests.get(url, timeout=12, stream=True, headers={"User-Agent": UA})
-            if r.status_code != 200:
-                return None
-            buf = b""
-            for chunk in r.iter_content(8192):
-                buf += chunk
-                start = buf.find(b"\xff\xd8")
-                if start >= 0:
-                    end = buf.find(b"\xff\xd9", start)
-                    if end > 0:
-                        return buf[start : end + 2]
-                if len(buf) > 3_000_000:
-                    break
-            return None
-        except requests.RequestException:
-            return None
-
     def _render_latest_jpeg(self) -> bytes | None:
         """executor 线程内：回读后台解码缓存的最新帧 JPEG。
 
@@ -613,18 +773,11 @@ class HonorCameraEntity(HonorDeviceEntity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        # 1. 用户配置的 http 快照 / MJPEG 桥接优先
-        url = self._snapshot
-        if not url and self._bridge.lower().startswith("http"):
-            url = self._bridge
-        if url:
-            return await self.hass.async_add_executor_job(self._fetch_jpeg, url)
-
-        # 2. 自建 EUC 隧道兜底：lazy 启动后台会话，取最新帧 JPEG
+        """按所选取流方式 lazy 启动后台会话，回读最新帧 JPEG。"""
         await self.hass.async_add_executor_job(self._session.ensure_start)
         return await self.hass.async_add_executor_job(self._render_latest_jpeg)
 
     async def async_will_remove_from_hass(self) -> None:
-        """实体卸载时关闭后台隧道会话。"""
+        """实体卸载时关闭后台会话。"""
         await self.hass.async_add_executor_job(self._session.close)
         await super().async_will_remove_from_hass()

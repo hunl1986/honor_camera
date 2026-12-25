@@ -106,12 +106,6 @@ class HonorClient:
             out["profile"] = self.profile
         return out
 
-    @property
-    def token_valid(self) -> bool:
-        if not self.access_token:
-            return False
-        return self.expire_time <= 0 or self.expire_time > time.time() * 1000
-
     # ------------------------------------------------------- 第 1 步：密码
     def login_start(self, username: str, password: str) -> str:
         """提交账号密码。返回脱敏手机号；若服务端要求短信则抛 HonorSmsRequired。"""
@@ -370,6 +364,27 @@ class HonorClient:
             8002,
         )
         return js.get("body") or []
+
+    def get_cloud_pull_url(self, device_id: str) -> tuple[str, int | None]:
+        """云端转推流：先判断设备是否支持云端转推，再取可拉流地址。
+
+        返回 ``(pull_url, watch_type)``；设备未开启转推或不下发地址时抛 HonorError。
+        ``watch_type``：19=RTMP、20=FLV、21=HLS。
+        """
+        self.ensure_token()
+        stream = self.check_stream_type([device_id])
+        info = next(
+            (x for x in stream if x.get("device_id") == device_id),
+            stream[0] if stream else {},
+        )
+        if not info.get("is_stream"):
+            raise HonorError("设备未开启云端转推流（is_stream=0），请改用 EUC 私有隧道")
+        rows = self.get_watch_url(device_id)
+        for row in rows:
+            url = row.get("pull_url") or ""
+            if url:
+                return url, row.get("watch_type")
+        raise HonorError("云端未下发可拉取的流地址（GetWatchUrl 返回空）")
 
     def euc_tunnel(self, device_id: str, relay: tuple[str, int] | None = None) -> "EucTunnel":
         """构造 EUC 私有隧道客户端（仅组装凭证，不主动建连）。

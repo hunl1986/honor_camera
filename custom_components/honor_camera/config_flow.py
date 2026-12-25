@@ -27,7 +27,16 @@ from .api import (
     HonorError,
     HonorSmsRequired,
 )
-from .const import DOMAIN
+from .const import (
+    CONF_STREAM_MODE,
+    DEFAULT_STREAM_MODE,
+    DOMAIN,
+    MODE_CLOUD,
+    MODE_EUC,
+    MODE_LABELS,
+    resolve_stream_mode,
+)
+from .entity import camera_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -217,33 +226,140 @@ class HonorCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class HonorCameraOptionsFlow(config_entries.OptionsFlow):
-    """可选：填写外部桥接取流地址（rtsp:// / http MJPEG / http 快照）。
+    """按设备选择实时画面取流方式：云端转推流 / EUC 私有隧道。
 
-    未填时集成在后台自建 EUC 私有隧道取流，ffmpeg 解码出快照；填了桥接地址则优先走桥接。
+    先列出账号下全部设备（单台也列出），选项标注当前方式与云端转推支持
+    情况；勾选要修改的设备后再选目标方式。切换后集成重载，选中的相机实体
+    按所选方式取流，未勾选设备保持原方式。云端转推流仅在设备
+    ``CheckDeviceStreamType is_stream=1`` 时可用；不支持的设备不提供云端选项，
+    后端也会拦截，不会切到不可用的云端方式。
     """
 
     def __init__(self, config_entry) -> None:
         self._entry = config_entry
+        self._selected: list[str] = []
+        # device_id -> 是否支持云端转推（is_stream=1）；查询失败为空表，视为未知。
+        self._stream_cap: dict[str, bool] = {}
+
+    def _devices(self) -> dict[str, dict]:
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        if coordinator is None:
+            return {}
+        return dict(coordinator.data.devices or {})
+
+    def _client(self):
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self._entry.entry_id)
+        return getattr(coordinator, "client", None)
+
+    async def _load_stream_cap(self, device_ids: list[str]) -> None:
+        """查询各设备云端转推能力；网络/接口异常时留空，不阻断选择流程。"""
+        self._stream_cap = {}
+        client = self._client()
+        if client is None or not device_ids:
+            return
+        try:
+            rows = await self.hass.async_add_executor_job(
+                client.check_stream_type, device_ids
+            )
+            for row in rows:
+                did = row.get("device_id")
+                if did:
+                    self._stream_cap[did] = bool(row.get("is_stream"))
+        except Exception:  # noqa: BLE001
+            self._stream_cap = {}
 
     async def async_step_init(self, user_input=None):
+        devices = self._devices()
+        if not devices:
+            # 暂无可配置设备：不改动既有选项，直接结束。
+            return self.async_create_entry(title="", data=dict(self._entry.options))
+        await self._load_stream_cap(list(devices.keys()))
+        return await self.async_step_select_devices(None)
+
+    async def async_step_select_devices(self, user_input=None):
+        devices = self._devices()
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            self._selected = list(user_input.get("device_ids") or [])
+            if not self._selected:
+                return self.async_show_form(
+                    step_id="select_devices",
+                    data_schema=self._device_schema(devices),
+                    errors={"base": "no_device"},
+                )
+            return await self.async_step_choose_mode(None)
+
         return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(
-                        "bridge_url",
-                        default=self._entry.options.get("bridge_url", ""),
-                    ): str,
-                    vol.Optional(
-                        "snapshot_url",
-                        default=self._entry.options.get("snapshot_url", ""),
-                    ): str,
-                    vol.Optional(
-                        "rtsp_url",
-                        default=self._entry.options.get("rtsp_url", ""),
-                    ): str,
-                }
-            ),
+            step_id="select_devices",
+            data_schema=self._device_schema(devices),
+            description_placeholders={"count": str(len(devices))},
+        )
+
+    def _device_schema(self, devices: dict[str, dict]) -> vol.Schema:
+        options: dict[str, str] = {}
+        for did, dev in devices.items():
+            mode = resolve_stream_mode(self._entry.options, did)
+            cap = self._stream_cap.get(did)
+            if cap is True:
+                cap_label = "云端转推：支持"
+            elif cap is False:
+                cap_label = "云端转推：不支持"
+            else:
+                cap_label = "云端转推：未知"
+            options[did] = f"{camera_name(did, dev)}（当前：{MODE_LABELS[mode]}｜{cap_label}）"
+        return vol.Schema(
+            {vol.Required("device_ids", default=list(options)): cv.multi_select(options)}
+        )
+
+    def _selected_devices(self, devices: dict[str, dict]) -> list[str]:
+        return [did for did in self._selected if did in devices]
+
+    def _mode_schema(self, cloud_available: bool) -> vol.Schema:
+        choices: dict[str, str] = {MODE_EUC: MODE_LABELS[MODE_EUC]}
+        if cloud_available:
+            choices[MODE_CLOUD] = MODE_LABELS[MODE_CLOUD]
+        return vol.Schema(
+            {vol.Required(CONF_STREAM_MODE, default=DEFAULT_STREAM_MODE): vol.In(choices)}
+        )
+
+    async def async_step_choose_mode(self, user_input=None):
+        devices = self._devices()
+        sel = self._selected_devices(devices)
+        names = [camera_name(did, devices[did]) for did in sel]
+        unsupported = [
+            camera_name(did, devices[did])
+            for did in sel
+            if self._stream_cap.get(did) is False
+        ]
+        # 选中设备中只要有一台未明确不支持（支持或未知），就保留云端选项；
+        # 全部明确不支持时只提供 EUC 私有隧道。
+        cloud_available = any(self._stream_cap.get(did) is not False for did in sel)
+
+        if user_input is not None:
+            mode = user_input[CONF_STREAM_MODE]
+            if mode == MODE_CLOUD and unsupported:
+                return self.async_show_form(
+                    step_id="choose_mode",
+                    data_schema=self._mode_schema(cloud_available),
+                    description_placeholders={
+                        "devices": "、".join(names),
+                        "unsupported": "、".join(unsupported),
+                    },
+                    errors={"base": "cloud_unsupported"},
+                )
+            raw = self._entry.options.get(CONF_STREAM_MODE)
+            current = raw if isinstance(raw, dict) else {}
+            merged = dict(current)
+            for did in sel:
+                merged[did] = mode
+            return self.async_create_entry(
+                title="", data={CONF_STREAM_MODE: merged}
+            )
+
+        return self.async_show_form(
+            step_id="choose_mode",
+            data_schema=self._mode_schema(cloud_available),
+            description_placeholders={
+                "devices": "、".join(names),
+                "unsupported": "、".join(unsupported),
+            },
         )

@@ -5,12 +5,7 @@ MANUFACTURER = "荣耀/华为智选 (Danale OEM)"
 
 # ---- 华为账号 CAS（按 iOS App 内 H5 的真实参数复刻）----
 CLIENT_ID = "100398835"
-HW_CLIENT_ID = CLIENT_ID
 REDIRECT_URI = "hms://www.example.com"
-HW_SCOPE = (
-    "https://www.huawei.com/auth/account/base.profile "
-    "https://www.huawei.com/auth/account/age.range"
-)
 # 抓包中 redirect 的 scope 带 openid 前缀，保持一致
 SCOPE_WITH_OPENID = "openid https://www.huawei.com/auth/account/base.profile https://www.huawei.com/auth/account/age.range"
 CAS = "https://id1.cloud.huawei.com/CAS/IDM_W/ajaxHandler"
@@ -18,14 +13,6 @@ CVERSION = "UP_CAS_6.26.4.100_blue"
 # App 内 H5 用的是 90 / 90000300（网页版是 0 / 0）
 REQ_CLIENT_TYPE = "90"
 LOGIN_CHANNEL = "90000300"
-WEB_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-# 网页 jsAnalysis.js 生成的设备指纹（一次采集即可复用）
-FP = (
-    "sNyslqydq4zohuuc+oq0g7aBuIW9iOWBuNax0rCf+5ytnKyaoKaX9JH0l/LHpcL5yqubq5//nbrduc6+gFk9THZCIxQjFCFEcUdwVzMDYQJkV2UCMwpsD2xcYlYxAJz6yKac+c6pnaiVstSjzvDa/5vqhffLmquYocP6nKuc/sWikvfFp5X2kOqNuty/j7+KvIKzheeD5Nbs3emJ6Ymtnt6eqs/4wI28j+vT4Orf7NiyhbyJuNG1hOfU69K11bXVsJjyxaeVo8OnnriFx4vrjrqJuIWwy6ubrc/4xKKVrJn6yKWRqML3w6PE9JGhlqGVoZGpm6qbv4zIkL2OvIu6ir+L7oiwmqnLrMn5wffC95C9heLW5dG1hLDM+JKkwNvuiOLHo9ahna2bo5WtmKSar52rnK6L75rj3/PG/cztiuaL/o6wzf2fp8T1xvTF9Jbw2u6PtoOxhLfQ/Mn/zfWS9JWimKbH98Wg/Jn9mLHZqNTuy6bKqsir+YzkkfGX88/8y/7E8Njj1ODo1LGD5tLg7ou/je/b7d653O3Y59+9hb3dv93p3One79np3bjVsMuonqiR9cz+yaqeqMHw27vZudzujL6Fs9awy/yaqpGg/c/4laKH6Ibmi7f7le6E74Lg+Zb0naHuiPOB44PylLXautzmkeKU9tO817GN9p2x87yd8oHm2IAWe0l6Xy1NJB4sGy4dOkooUHJABjcGI1E4CjgHPg0qWi4QPgQxANmvy6jA0++Mu4+9j7jW49Lm1+PSt47s2eDm1LWEstCqmvyd+c/3lPCJv4q92eC5nv6OsJ/9mPbB+cDauo2+i7zduojk1efV4YS11eHZvN/uib+HtIS63+6O6Nc="
-)
 
 # ---- 大拿云（Danale）----
 DN_CLIENT_ID = "6794e1929d18e43fca9071326ba85628"
@@ -61,9 +48,25 @@ CONF_USER_NAME = "user_name"
 CONF_APP_DID = "app_did"
 CONF_EXPIRE = "expire_time"
 CONF_DEVICE_IDS = "device_ids"
-CONF_RTSP = "rtsp_url"
-CONF_BRIDGE_URL = "bridge_url"
-CONF_SNAPSHOT_URL = "snapshot_url"
+CONF_STREAM_MODE = "stream_mode"
+# 实时画面取流方式：cloud=云端转推流（CheckDeviceStreamType / GetWatchUrl 拉流），
+# euc=自建大拿 EUC 私有隧道（两层 AES-CBC 解密重组 HEVC）。
+MODE_CLOUD = "cloud"
+MODE_EUC = "euc"
+DEFAULT_STREAM_MODE = MODE_EUC
+
+# 选项里展示给用户的方式名（与配置流 vol.In 文案保持一致）。
+MODE_LABELS = {MODE_CLOUD: "云端转推流", MODE_EUC: "EUC 私有隧道"}
+
+# options 里按设备存取流方式：{device_id: mode}；兼容升级前的全局字符串。
+def resolve_stream_mode(options: dict, device_id: str) -> str:
+    """取某台设备的取流方式；未单独配置时回落默认 EUC。"""
+    raw = (options or {}).get(CONF_STREAM_MODE, DEFAULT_STREAM_MODE)
+    if isinstance(raw, dict):
+        mode = raw.get(device_id, DEFAULT_STREAM_MODE)
+        return mode if mode in MODE_LABELS else DEFAULT_STREAM_MODE
+    return raw if raw in MODE_LABELS else DEFAULT_STREAM_MODE
+
 
 DEFAULT_SCAN_INTERVAL = 60
 

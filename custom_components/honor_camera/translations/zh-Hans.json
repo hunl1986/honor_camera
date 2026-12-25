@@ -49,6 +49,7 @@
       "invalid_code": "验证码错误或已过期",
       "invalid_creds": "接入凭据无效",
       "no_device": "请至少选择一台摄像机",
+      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道",
       "captcha": "华为风控要求图形验证码：请先在手机 App 上正常登录一次，等待约 10 分钟后重试",
       "cannot_connect": "无法连接华为/大拿云服务器，请稍后重试",
       "unknown": "未知错误，请查看日志"
@@ -58,14 +59,23 @@
     }
   },
   "options": {
+    "error": {
+      "no_device": "请至少选择一台摄像机",
+      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道"
+    },
     "step": {
-      "init": {
-        "title": "可选设置",
-        "description": "云端不下发 RTSP/HLS（GetWatchUrl → 100037）。未填桥接地址时，集成会在后台自建 EUC 私有隧道：两层 AES-CBC 解密 + PKCS7 剥离 + ts/seq 重组为 HEVC，后台常驻 ffmpeg 管道持续解码缓存最新帧；填了 rtsp:// 或 http:// 桥接/MJPEG 地址则优先走桥接。",
+      "select_devices": {
+        "title": "选择要切换的摄像机",
+        "description": "共 {count} 台摄像机，勾选需要更改实时画面方式的设备；括号内标注该设备当前的取流方式与云端转推支持情况。",
         "data": {
-          "bridge_url": "桥接取流地址（rtsp://… 或 http://…MJPEG，可留空）",
-          "snapshot_url": "快照地址（http://…jpg，可留空）",
-          "rtsp_url": "RTSP 地址（可留空，等同 bridge_url）"
+          "device_ids": "摄像机"
+        }
+      },
+      "choose_mode": {
+        "title": "选择取流方式",
+        "description": "将「{devices}」的实时画面切换为所选方式。标注为「云端转推：不支持」的设备不能切换为云端转推流；EUC 私有隧道为客户端自建隧道，两层 AES-CBC 解密重组 HEVC。",
+        "data": {
+          "stream_mode": "取流方式"
         }
       }
     }
