@@ -342,24 +342,28 @@ class AvReassembler:
         self._pending: dict[int, list[AvFrame]] = {}
         self._max_gap = max_gap
 
-    def push(self, fr: AvFrame) -> bytes | None:
-        """推入一帧已解密分片；返回拼好的完整 NAL 字节，未凑齐返回 None。"""
+    def push(self, fr: AvFrame) -> tuple[bytes | None, AvFrame | None]:
+        """推入一帧已解密分片；返回拼好的完整 NAL 与代表帧（含 key_frame/ts）。
+
+        未凑齐返回 ``(None, None)``。
+        """
         if fr.data_code != 4 or not fr.cipher:
-            return None
+            return None, None
         if fr.totseq <= 1:
-            return fr.cipher
+            return fr.cipher, fr
         group = self._pending.setdefault(fr.ts, [])
         group.append(fr)
         if len(group) < fr.totseq:
-            return None
+            return None, None
         group.sort(key=lambda x: x.seq)
         nal = b"".join(x.cipher for x in group)
+        rep = group[0]
         del self._pending[fr.ts]
         # 兜底清理：积压过多时丢弃最旧未凑齐组，防止内存泄漏
         if len(self._pending) > self._max_gap:
             oldest = next(iter(self._pending))
             del self._pending[oldest]
-        return nal
+        return nal, rep
 
 
 
@@ -703,15 +707,23 @@ class EucTunnel:
                 fr.cipher = decrypt_media_block(self._l2_key, self._l2_iv, fr.cipher)
             yield fr
 
-    def iter_nals(self):
+    def iter_nals(self, meta: bool = False):
         """在 iter_av_frames 之上做传输片重组，产出完整 HEVC NAL 字节。
 
         重组规则见 `AvReassembler`：同 ts 的多分片按 seq 排序拼接，单片直出；
         二层块已剥离 PKCS7 填充。媒体链经在线 hook + 离线明文重组双重验证可出
         1920×1080 HEVC 画面。
+
+        ``meta=True`` 时产出 ``(nal, key_frame, ts)`` 三元组，供上层按源帧时间戳
+        做抖动缓冲/限速（对照 App DistributeController 的出队调度）；默认仍只
+        产出 NAL 字节，向后兼容。
         """
         reasm = AvReassembler()
         for fr in self.iter_av_frames():
-            nal = reasm.push(fr)
-            if nal is not None:
+            nal, rep = reasm.push(fr)
+            if nal is None:
+                continue
+            if meta:
+                yield nal, (rep.key_frame if rep else 0), (rep.ts if rep else 0)
+            else:
                 yield nal

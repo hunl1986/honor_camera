@@ -13,7 +13,7 @@
 - **设备与告警轮询**：`MyAllDeviceList`（设备列表）、`GetDevMsgList`（告警消息），默认 60 秒轮询一次。
 - **实时画面（自建 EUC 隧道兜底）**
   - 选项里填了 `rtsp_url` / `bridge_url` / `snapshot_url` 时优先走桥接 / 快照地址。
-  - 未填桥接地址时，集成在后台自建 EUC 私有隧道：`RelayInit → EchoTest → StartVideo → DevEucHb 心跳`，媒体帧经两层 AES-128-CBC 解密、剥离 PKCS7 填充、按时间戳 / 片序号重组为完整 HEVC NAL；后台常驻一条 ffmpeg 管道持续解码，快照回读最新帧 JPEG，不再每次取图重开进程。
+  - 未填桥接地址时，集成在后台自建 EUC 私有隧道：`RelayInit → EchoTest → StartVideo → DevEucHb 心跳`，媒体帧经两层 AES-128-CBC 解密、剥离 PKCS7 填充、按时间戳 / 片序号重组为完整 HEVC NAL。调度对照大拿 App 的三级队列模型：收帧先入有界抖动缓冲队列，独立喂码线程按源帧时间戳对齐限速后写入常驻 ffmpeg 管道，stdout 解码切帧并缓存最新 JPEG，不再每次取图重开进程。
 - **实体平台**
   - `camera`：摄像机实体（快照出图）。
   - `binary_sensor`：在线状态（CONNECTIVITY）、移动侦测（MOTION）。
@@ -75,7 +75,7 @@
 
 ## 已知限制
 
-- 自建隧道当前只输出 **ffmpeg 解码的 JPEG 快照**，未向 HA 暴露实时 WebRTC / RTSP 流源；后台常驻解码并缓存最新帧，MJPEG 流按 0.25s 间隔（**4fps**）均匀抽帧回读最新帧出图。
+- 自建隧道当前只输出 **ffmpeg 解码的 JPEG 快照**，未向 HA 暴露实时 WebRTC / RTSP 流源；抖动缓冲队列隔离网络突发、喂码线程按源时钟匀速送解码，缓存层按 0.22s 间隔均匀抽帧，MJPEG 流按 0.25s 间隔（**4fps**）回读最新帧出图。
 - 实时画面依赖设备在线、大拿 relay 可达；握手或解码失败时实体如实返回空画面，不伪造图像。
 - 协议为逆向复刻，可能随官方 App / 服务端更新而失效；图形验证码风控需先在手机 App 正常登录一次后再重试。
 

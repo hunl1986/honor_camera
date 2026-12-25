@@ -18,6 +18,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import queue
 import subprocess
 import tempfile
 import threading
@@ -123,16 +124,22 @@ async def async_setup_entry(
 class _EucLiveSession:
     """后台持有一条 EUC 隧道，持续收 HEVC NAL，常驻 ffmpeg 管道解码并缓存最新帧。
 
-    解码链路：``iter_nals()`` 产出的裸 HEVC NAL 持续写入一条常驻 ffmpeg 进程的
-    stdin（``-f hevc``），stdout 以 MJPEG 帧序列吐出；读线程按 SOI(FFD8)/EOI(FFD9)
-    切帧并原子更新最新一帧。``latest_jpeg`` 只回读缓存字节，不再每次取图重开进程、
-    写临时文件或从整段 GOP 头重解码。
+    调度对照 App（大拿 SDK 三级队列模型，反编译自 ``DistributeController`` /
+    ``DecoderHelper``）：
+
+      * 收帧线程把整帧 NAL 放入有界队列（抖动缓冲），与解码/喂码解耦；
+      * 独立喂码线程出队，按源帧 ``time_stamp`` 与墙钟差值追赶睡眠，对齐源流
+        时钟匀速喂给 ffmpeg，避免网络/解码突发把成片帧灌进管道；
+      * ffmpeg stdin 持续收裸 HEVC，stdout 以 MJPEG 帧序列吐出，读线程按
+        SOI(FFD8)/EOI(FFD9) 切帧并原子更新最新一帧。
 
     全部网络/解码异常在内部吞掉并记录日志；对外只暴露最新 JPEG 或 None，
     绝不向实体泄露未捕获的隧道错误。
     """
 
     MAX_QUEUED = 64
+    # 抖动缓冲队列容量（整帧数，源流约 13fps，18 帧 ≈ 1.3s 反压余量）
+    _NAL_QUEUE_MAX = 18
     # 缓存帧视为新鲜的最长秒数；超过则回退一次性兜底解码
     _JPEG_TTL = 5.0
 
@@ -149,6 +156,9 @@ class _EucLiveSession:
         self._decoder_dead = False
         self._tunnel = None
         self._thread: threading.Thread | None = None
+        self._feeder: threading.Thread | None = None
+        self._nal_q: "queue.Queue[tuple[bytes, int, int]]" = queue.Queue(
+            maxsize=self._NAL_QUEUE_MAX)
         self._ffmpeg: subprocess.Popen | None = None
         self._reader: threading.Thread | None = None
         self._stop = threading.Event()
@@ -198,15 +208,16 @@ class _EucLiveSession:
         # ffmpeg 探测放在后台线程，避免在事件循环里同步起子进程
         self._ffmpeg_path = _find_ffmpeg()
         self._start_decoder()
+        self._feeder = threading.Thread(
+            target=self._feed_loop, name=f"honor-feed-{self._device_id[-6:]}",
+            daemon=True)
+        self._feeder.start()
         last_hb = time.time()
         try:
-            for nal in tunnel.iter_nals():
+            for nal, kf, ts in tunnel.iter_nals(meta=True):
                 if self._stop.is_set():
                     break
-                if self._decoder_dead:
-                    self._restart_decoder()
-                self._push(nal)
-                self._feed_decoder(nal)
+                self._enqueue(nal, kf, ts)
                 now = time.time()
                 if now - last_hb >= 2.0:
                     try:
@@ -221,6 +232,52 @@ class _EucLiveSession:
         finally:
             self._close_decoder()
             self._close_tunnel()
+
+    def _enqueue(self, nal: bytes, kf: int, ts: int) -> None:
+        """整帧入抖动缓冲队列；积压时对照 App dropMode 丢弃非关键帧。
+
+        队列满：关键帧（含 VPS/SPS/PPS/IDR）到来前，队列里的残差帧已无参考意义，
+        清空积压后追最新关键帧；非关键帧直接丢弃新帧，让解码流追平，避免阻塞
+        收帧线程。
+        """
+        try:
+            self._nal_q.put_nowait((nal, kf, ts))
+        except queue.Full:
+            if kf:
+                with self._lock:
+                    while not self._nal_q.empty():
+                        self._nal_q.get_nowait()
+                try:
+                    self._nal_q.put_nowait((nal, kf, ts))
+                except queue.Full:
+                    pass
+
+    def _feed_loop(self) -> None:
+        """喂码线程：出队 → 按源帧时间戳对齐限速 → 写入 ffmpeg stdin。
+
+        复刻 App ``DistributeController.run`` 的出队调度：相邻帧用源 ``time_stamp``
+        差值与墙钟差值比较，我们跑得比源流快时补睡差值，使喂码节奏对齐源时钟；
+        时间戳回绕/跳变（差值 >2000ms）则不睡眠，避免长睡。
+        """
+        prev_ts = 0
+        prev_wall = 0.0
+        while not self._stop.is_set():
+            try:
+                nal, _kf, ts = self._nal_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if self._decoder_dead:
+                self._restart_decoder()
+            if prev_wall and ts >= prev_ts and (ts - prev_ts) < 2000:
+                target = (ts - prev_ts) / 1000.0
+                elapsed = time.time() - prev_wall
+                sleep_s = target - elapsed
+                if sleep_s > 0:
+                    time.sleep(min(sleep_s, 0.5))
+            self._push(nal)
+            self._feed_decoder(nal)
+            prev_ts = ts
+            prev_wall = time.time()
 
     def _restart_decoder(self) -> None:
         """解码进程崩溃后重启，并重喂最近一段 GOP 缓冲，使其尽快出帧。
@@ -383,6 +440,12 @@ class _EucLiveSession:
 
     def close(self) -> None:
         self._stop.set()
+        with self._lock:
+            while not self._nal_q.empty():
+                try:
+                    self._nal_q.get_nowait()
+                except queue.Empty:
+                    break
         self._close_decoder()
         self._close_tunnel()
 
