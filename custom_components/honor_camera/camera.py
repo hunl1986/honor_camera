@@ -48,6 +48,12 @@ _VPS, _SPS, _PPS, _IDR_W = 32, 33, 34, 19
 # 抽帧，ffmpeg 每解出一帧即覆盖缓存，前端按此间隔回读最新帧。
 _FRAME_INTERVAL = 0.1
 
+# ffmpeg 输出 MJPEG 的目标宽度（源流 1920×1080）。真机实测：1080p 全尺寸 HEVC
+# 软解 + MJPEG 编码在小内存容器上是卡顿主因——解码侧掉到约 10~12fps、偶发 2~3.5s
+# 停顿，单帧约 59KB（带宽约 600KB/s）。缩放到 1280 宽后解码侧可稳定跟随源流约
+# 13fps、单帧降到约 36~40KB，秒级停顿基本消除；高度按 16:9 等比取偶数值。
+_OUTPUT_WIDTH = 1280
+
 
 def _nal_type(nal: bytes) -> int:
     """返回 HEVC NAL 类型；非标准起始码返回 -1。"""
@@ -302,7 +308,8 @@ class _EucLiveSession:
                 [
                     self._ffmpeg_path, "-y", "-v", "error",
                     "-f", "hevc", "-i", "-",
-                    "-an", "-f", "image2pipe", "-vcodec", "mjpeg",
+                    "-an", "-vf", f"scale={_OUTPUT_WIDTH}:-2",
+                    "-f", "image2pipe", "-vcodec", "mjpeg",
                     "-q:v", "5", "-",
                 ],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -416,8 +423,8 @@ class _EucLiveSession:
                 fh.write(h265)
             r = subprocess.run(
                 [self._ffmpeg_path, "-y", "-v", "error", "-f", "hevc", "-i", tmp,
-                 "-frames:v", "1", "-an", "-f", "image2pipe",
-                 "-vcodec", "mjpeg", "-"],
+                 "-frames:v", "1", "-an", "-vf", f"scale={_OUTPUT_WIDTH}:-2",
+                 "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
                 capture_output=True, timeout=10,
             )
             if r.returncode == 0 and r.stdout[:2] == b"\xff\xd8":
