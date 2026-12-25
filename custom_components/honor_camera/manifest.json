@@ -8,6 +8,6 @@
   "integration_type": "hub",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/hunl1986/honor_camera/issues",
-  "requirements": ["requests>=2.20,<3.0"],
+  "requirements": [],
   "version": "1.6.0"
 }
