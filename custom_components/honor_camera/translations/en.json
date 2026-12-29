@@ -1,0 +1,98 @@
+{
+  "config": {
+    "flow_title": "荣耀智能摄像机",
+    "step": {
+      "user": {
+        "title": "荣耀智能摄像机",
+        "description": "选择接入方式。",
+        "menu_options": {
+          "login": "手机号 + 密码登录（推荐）",
+          "creds": "粘贴接入凭据（免短信）"
+        }
+      },
+      "login": {
+        "title": "手机号 + 密码",
+        "description": "输入手机号密码即可：受信任设备约 3 秒直接完成、免短信；若华为要求二次验证，会自动弹出短信验证码一步。",
+        "data": {
+          "username": "手机号",
+          "password": "密码"
+        }
+      },
+      "sms": {
+        "title": "短信验证码",
+        "description": "验证码已发送到 {phone}。",
+        "data": {
+          "code": "验证码"
+        }
+      },
+      "creds": {
+        "title": "接入凭据",
+        "description": "填入已取得的接入凭据（access_token / access_key / secret_key / user_id）。集成会用 RefreshAccessToken 自动续期，之后不再需要短信。",
+        "data": {
+          "access_token": "access_token",
+          "access_key": "access_key",
+          "secret_key": "secret_key",
+          "user_id": "user_id",
+          "user_name": "账号标识（可留空）"
+        }
+      },
+      "devices": {
+        "title": "选择要添加的摄像机",
+        "description": "勾选需要接入 Home Assistant 的设备；默认使用 EUC 私有隧道取流（两层 AES-CBC 解密重组为 HEVC，后台常驻 ffmpeg 管道持续解码缓存最新帧）。",
+        "data": {
+          "device_ids": "摄像机"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "账号或密码错误",
+      "invalid_code": "验证码错误或已过期",
+      "invalid_creds": "接入凭据无效",
+      "no_device": "请至少选择一台摄像机",
+      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道",
+      "captcha": "华为风控要求图形验证码：请先在手机 App 上正常登录一次，等待约 10 分钟后重试",
+      "cannot_connect": "无法连接华为/大拿云服务器，请稍后重试",
+      "unknown": "未知错误，请查看日志"
+    },
+    "abort": {
+      "already_configured": "该账号已配置"
+    }
+  },
+  "options": {
+    "error": {
+      "no_device": "请至少选择一台摄像机",
+      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道"
+    },
+    "step": {
+      "select_devices": {
+        "title": "选择要切换的摄像机",
+        "description": "共 {count} 台摄像机，勾选需要更改实时画面方式的设备；括号内标注该设备当前的取流方式与云端转推支持情况。",
+        "data": {
+          "device_ids": "摄像机"
+        }
+      },
+      "choose_mode": {
+        "title": "选择取流方式",
+        "description": "将「{devices}」的实时画面切换为所选方式。标注为「云端转推：不支持」的设备不能切换为云端转推流；EUC 私有隧道为客户端自建隧道，两层 AES-CBC 解密重组 HEVC。",
+        "data": {
+          "stream_mode": "取流方式"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "online": {
+        "name": "在线状态"
+      },
+      "motion": {
+        "name": "移动侦测"
+      }
+    },
+    "sensor": {
+      "last_alarm": {
+        "name": "最近告警时间"
+      }
+    }
+  }
+}
