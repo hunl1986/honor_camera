@@ -1,81 +1,81 @@
 {
   "config": {
-    "flow_title": "荣耀智能摄像机",
+    "flow_title": "Honor Smart Camera",
     "step": {
       "user": {
-        "title": "荣耀智能摄像机",
-        "description": "选择接入方式。",
+        "title": "Honor Smart Camera",
+        "description": "Choose how to connect.",
         "menu_options": {
-          "login": "手机号 + 密码登录（推荐）",
-          "creds": "粘贴接入凭据（免短信）"
+          "login": "Phone number and password (recommended)",
+          "creds": "Paste access credentials (no SMS)"
         }
       },
       "login": {
-        "title": "手机号 + 密码",
-        "description": "输入手机号密码即可：受信任设备约 3 秒直接完成、免短信；若华为要求二次验证，会自动弹出短信验证码一步。",
+        "title": "Phone number and password",
+        "description": "Enter your phone number and password. Trusted devices sign in in about 3 seconds without an SMS; if Huawei asks for a second factor, an SMS code step appears automatically.",
         "data": {
-          "username": "手机号",
-          "password": "密码"
+          "username": "Phone number",
+          "password": "Password"
         }
       },
       "sms": {
-        "title": "短信验证码",
-        "description": "验证码已发送到 {phone}。",
+        "title": "SMS verification code",
+        "description": "A verification code was sent to {phone}.",
         "data": {
-          "code": "验证码"
+          "code": "Verification code"
         }
       },
       "creds": {
-        "title": "接入凭据",
-        "description": "填入已取得的接入凭据（access_token / access_key / secret_key / user_id）。集成会用 RefreshAccessToken 自动续期，之后不再需要短信。",
+        "title": "Access credentials",
+        "description": "Enter existing access credentials (access_token / access_key / secret_key / user_id). The integration renews them with RefreshAccessToken, so no SMS is needed afterwards.",
         "data": {
           "access_token": "access_token",
           "access_key": "access_key",
           "secret_key": "secret_key",
           "user_id": "user_id",
-          "user_name": "账号标识（可留空）"
+          "user_name": "Account identifier (optional)"
         }
       },
       "devices": {
-        "title": "选择要添加的摄像机",
-        "description": "勾选需要接入 Home Assistant 的设备；默认使用 EUC 私有隧道取流（两层 AES-CBC 解密重组为 HEVC，后台常驻 ffmpeg 管道持续解码缓存最新帧）。",
+        "title": "Select cameras to add",
+        "description": "Select the cameras to add to Home Assistant. Live view uses the EUC private tunnel by default (two-layer AES-CBC decryption reassembled into HEVC, with a long-running ffmpeg pipeline keeping the latest frame).",
         "data": {
-          "device_ids": "摄像机"
+          "device_ids": "Cameras"
         }
       }
     },
     "error": {
-      "invalid_auth": "账号或密码错误",
-      "invalid_code": "验证码错误或已过期",
-      "invalid_creds": "接入凭据无效",
-      "no_device": "请至少选择一台摄像机",
-      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道",
-      "captcha": "华为风控要求图形验证码：请先在手机 App 上正常登录一次，等待约 10 分钟后重试",
-      "cannot_connect": "无法连接华为/大拿云服务器，请稍后重试",
-      "unknown": "未知错误，请查看日志"
+      "invalid_auth": "Invalid phone number or password",
+      "invalid_code": "Invalid or expired verification code",
+      "invalid_creds": "Invalid access credentials",
+      "no_device": "Select at least one camera",
+      "cloud_unsupported": "One of the selected cameras cannot use cloud relay streaming, use the EUC private tunnel instead",
+      "captcha": "Huawei risk control requires a graphical captcha: sign in once in the mobile app, wait about 10 minutes, then try again",
+      "cannot_connect": "Unable to reach the Huawei or Danale cloud, please try again later",
+      "unknown": "Unexpected error, check the logs"
     },
     "abort": {
-      "already_configured": "该账号已配置"
+      "already_configured": "This account is already configured"
     }
   },
   "options": {
     "error": {
-      "no_device": "请至少选择一台摄像机",
-      "cloud_unsupported": "所选设备中包含未开启云端转推流的设备，请改用 EUC 私有隧道"
+      "no_device": "Select at least one camera",
+      "cloud_unsupported": "One of the selected cameras cannot use cloud relay streaming, use the EUC private tunnel instead"
     },
     "step": {
       "select_devices": {
-        "title": "选择要切换的摄像机",
-        "description": "共 {count} 台摄像机，勾选需要更改实时画面方式的设备；括号内标注该设备当前的取流方式与云端转推支持情况。",
+        "title": "Select cameras to change",
+        "description": "{count} camera(s) available. Select the cameras whose live view method you want to change; the current method and cloud relay support are shown in brackets.",
         "data": {
-          "device_ids": "摄像机"
+          "device_ids": "Cameras"
         }
       },
       "choose_mode": {
-        "title": "选择取流方式",
-        "description": "将「{devices}」的实时画面切换为所选方式。标注为「云端转推：不支持」的设备不能切换为云端转推流；EUC 私有隧道为客户端自建隧道，两层 AES-CBC 解密重组 HEVC。",
+        "title": "Select live view method",
+        "description": "Switch live view for \"{devices}\" to the selected method. Cameras marked as not supporting cloud relay cannot use cloud relay streaming; the EUC private tunnel is a client-side tunnel that decrypts and reassembles HEVC using two-layer AES-CBC.",
         "data": {
-          "stream_mode": "取流方式"
+          "stream_mode": "Live view method"
         }
       }
     }
@@ -83,15 +83,15 @@
   "entity": {
     "binary_sensor": {
       "online": {
-        "name": "在线状态"
+        "name": "Online"
       },
       "motion": {
-        "name": "移动侦测"
+        "name": "Motion"
       }
     },
     "sensor": {
       "last_alarm": {
-        "name": "最近告警时间"
+        "name": "Last alarm time"
       }
     }
   }
